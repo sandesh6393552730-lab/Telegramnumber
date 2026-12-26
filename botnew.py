@@ -6,6 +6,8 @@ import sqlite3
 import os
 import re
 import html
+import time
+import threading
 from io import BytesIO
 from gtts import gTTS
 from threading import Thread
@@ -13,6 +15,7 @@ from flask import Flask
 
 # ==================== 🌐 24/7 KEEP ALIVE SERVER ====================
 app = Flask('')
+BOT_START_TIME = time.time()
 
 @app.route('/')
 def home():
@@ -38,8 +41,11 @@ DEVELOPER_NAME = "SANDESH SINGH"
 DEVELOPER_TAG = "@SANDESH870"
 ADMIN_PROFILE_URL = "https://t.me/SANDESH870"
 
+AUTO_DELETE_SECONDS = 15  # आम यूज़र्स के लिए रिजल्ट ऑटो-डिलीट टाइमर (एडमिन के लिए डिलीट नहीं होगा)
+
 user_chat_history = {}  # हर यूज़र की पिछली बातचीत याद रखने के लिए
 ai_disabled_users = set()  # जो यूज़र AI ऑफ करना चाहें
+admin_reply_map = {}  # एडमिन मैसेज रिप्लाई मैपिंग (admin_msg_id -> user_id)
 
 # 🖼️ Ultra-HD 3D Neon & Cyberpunk Banner Images
 WELCOME_3D_PHOTO = "https://images.unsplash.com/photo-1634017839464-5c339ebe3cb4?auto=format&fit=crop&w=1000&q=90"
@@ -94,6 +100,18 @@ def admin_footer(use_premium=True):
         f"{em('crown', use_premium)} <b>ADMIN :</b> <a href='{ADMIN_PROFILE_URL}'><b>{DEVELOPER_NAME}</b></a> ({DEVELOPER_TAG})"
     )
 
+# ⏳ स्मार्ट ऑटो-डिलीट टाइमर (सिर्फ़ आम यूज़र्स के लिए, एडमिन का डेटा सुरक्षित रहेगा)
+def auto_delete_msg(chat_id, message_id, delay_seconds=AUTO_DELETE_SECONDS):
+    if chat_id == ADMIN_ID:
+        return
+    def delete_job():
+        time.sleep(delay_seconds)
+        try:
+            bot.delete_message(chat_id, message_id)
+        except Exception:
+            pass
+    threading.Thread(target=delete_job, daemon=True).start()
+
 # 🔗 All 20 API Endpoints Mapped
 API_CONFIG = {
     "rc": {"url": "", "name": "🚗 Vehicle RC", "example": "WB26AW3880"},
@@ -138,7 +156,7 @@ def ask_sandesh_ai(user_id, user_name, user_query):
     )
 
     try:
-        api_url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent"
+        api_url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent"
         headers = {
             "Content-Type": "application/json",
             "X-goog-api-key": GEMINI_API_KEY
@@ -173,7 +191,7 @@ def send_voice_summary(chat_id, text_to_speak, caption="🎙️ AI Voice Informa
         tts.write_to_fp(audio_fp)
         audio_fp.seek(0)
         audio_fp.name = "assistant_report.ogg"
-        bot.send_voice(
+        return bot.send_voice(
             chat_id=chat_id,
             voice=audio_fp,
             caption=f"{caption}\n👑 <b>Admin:</b> {DEVELOPER_NAME} ({DEVELOPER_TAG})",
@@ -181,6 +199,7 @@ def send_voice_summary(chat_id, text_to_speak, caption="🎙️ AI Voice Informa
         )
     except Exception as e:
         print(f"[Voice Assistant Error]: {e}")
+        return None
 
 def extract_summary_for_voice(service_name, query, raw_data):
     clean_service = re.sub(r'[^\w\s]', '', service_name).strip()
@@ -253,7 +272,38 @@ cursor.execute("CREATE TABLE IF NOT EXISTS stats (id INTEGER PRIMARY KEY, total_
 cursor.execute("INSERT OR IGNORE INTO stats (id, total_searches) VALUES (1, 0)")
 cursor.execute("CREATE TABLE IF NOT EXISTS bot_settings (setting TEXT PRIMARY KEY, value TEXT NOT NULL)")
 cursor.execute("INSERT OR IGNORE INTO bot_settings (setting, value) VALUES ('maintenance', '0')")
+cursor.execute("CREATE TABLE IF NOT EXISTS api_status (api_key TEXT PRIMARY KEY, is_active INTEGER DEFAULT 1)")
+cursor.execute("CREATE TABLE IF NOT EXISTS search_cache (service_key TEXT, query TEXT, result TEXT, PRIMARY KEY (service_key, query))")
 conn.commit()
+
+def init_api_status():
+    for key in API_CONFIG.keys():
+        cursor.execute("INSERT OR IGNORE INTO api_status (api_key, is_active) VALUES (?, 1)", (key,))
+    conn.commit()
+
+init_api_status()
+
+def is_api_active(api_key):
+    cursor.execute("SELECT is_active FROM api_status WHERE api_key = ?", (api_key,))
+    row = cursor.fetchone()
+    return bool(row[0]) if row else True
+
+def toggle_api_status(api_key):
+    cursor.execute("SELECT is_active FROM api_status WHERE api_key = ?", (api_key,))
+    row = cursor.fetchone()
+    new_state = 0 if (row and row[0] == 1) else 1
+    cursor.execute("INSERT OR REPLACE INTO api_status (api_key, is_active) VALUES (?, ?)", (api_key, new_state))
+    conn.commit()
+    return new_state
+
+def get_cached_result(service_key, query):
+    cursor.execute("SELECT result FROM search_cache WHERE service_key = ? AND query = ?", (service_key, query.lower()))
+    row = cursor.fetchone()
+    return row[0] if row else None
+
+def save_cached_result(service_key, query, result_text):
+    cursor.execute("INSERT OR REPLACE INTO search_cache (service_key, query, result) VALUES (?, ?, ?)", (service_key, query.lower(), result_text))
+    conn.commit()
 
 def maintenance_enabled():
     cursor.execute("SELECT value FROM bot_settings WHERE setting = 'maintenance'")
@@ -284,7 +334,13 @@ def get_stats():
     total_users = cursor.fetchone()[0]
     cursor.execute("SELECT total_searches FROM stats WHERE id = 1")
     total_searches = cursor.fetchone()[0]
-    return total_users, total_searches
+    cursor.execute("SELECT COUNT(*) FROM search_cache")
+    cached_count = cursor.fetchone()[0]
+    uptime_sec = int(time.time() - BOT_START_TIME)
+    hours, rem = divmod(uptime_sec, 3600)
+    minutes, seconds = divmod(rem, 60)
+    uptime_str = f"{hours}h {minutes}m {seconds}s"
+    return total_users, total_searches, cached_count, uptime_str
 
 # ==================== 🛡️ STRICT FORCE JOIN CHECK ====================
 def check_all_joined(user_id, force_check_admin=False):
@@ -348,7 +404,8 @@ def user_main_markup(user_id=None):
     
     buttons = []
     for key, val in API_CONFIG.items():
-        buttons.append(make_btn(val["name"], callback_data=f"svc_{key}", style="primary"))
+        status_dot = "" if is_api_active(key) else " 🔴"
+        buttons.append(make_btn(f"{val['name']}{status_dot}", callback_data=f"svc_{key}", style="primary"))
     
     for i in range(0, len(buttons), 2):
         if i + 1 < len(buttons):
@@ -361,12 +418,13 @@ def user_main_markup(user_id=None):
     
     b_ai = make_btn(ai_status, callback_data="toggle_ai", style="success")
     b_voice = make_btn(voice_status, callback_data="toggle_voice", style="success")
-    b_contact = make_btn(f"💬 CONTACT ADMIN ({DEVELOPER_TAG})", url=ADMIN_PROFILE_URL, style="success")
+    b_support = make_btn("💬 MESSAGE ADMIN (DIRECT)", callback_data="msg_admin", style="success")
+    b_contact = make_btn(f"👑 ADMIN ({DEVELOPER_TAG})", url=ADMIN_PROFILE_URL, style="primary")
     b_chan = make_btn("📢 OFFICIAL CHANNEL", url=CHANNELS[0]["url"], style="primary")
     
     markup.add(b_ai, b_voice)
-    markup.add(b_contact)
-    markup.add(b_chan)
+    markup.add(b_support)
+    markup.add(b_contact, b_chan)
     return markup
 
 def admin_panel_markup():
@@ -375,11 +433,29 @@ def admin_panel_markup():
     b2 = types.InlineKeyboardButton("📢 BROADCAST", callback_data="admin_broadcast")
     status_text = "🔴 MAINT: ON" if maintenance_enabled() else "🟢 MAINT: OFF"
     b3 = types.InlineKeyboardButton(status_text, callback_data="admin_toggle_maint")
-    b4 = types.InlineKeyboardButton("🔒 TEST JOIN UI", callback_data="admin_test_join")
-    b5 = types.InlineKeyboardButton("❌ CLOSE", callback_data="close_panel")
+    b4 = types.InlineKeyboardButton("⚡ MANAGE APIS", callback_data="admin_manage_apis")
+    b5 = types.InlineKeyboardButton("👥 USER LIST", callback_data="admin_users")
+    b6 = types.InlineKeyboardButton("🔒 TEST JOIN UI", callback_data="admin_test_join")
+    b7 = types.InlineKeyboardButton("❌ CLOSE", callback_data="close_panel")
     markup.add(b1, b2)
     markup.add(b3, b4)
-    markup.add(b5)
+    markup.add(b5, b6)
+    markup.add(b7)
+    return markup
+
+def api_manager_markup():
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    btns = []
+    for key, val in API_CONFIG.items():
+        active = is_api_active(key)
+        status_label = "🟢 ON" if active else "🔴 OFF"
+        btns.append(types.InlineKeyboardButton(f"{val['name']} ({status_label})", callback_data=f"toggle_api_{key}"))
+    for i in range(0, len(btns), 2):
+        if i + 1 < len(btns):
+            markup.add(btns[i], btns[i+1])
+        else:
+            markup.add(btns[i])
+    markup.add(types.InlineKeyboardButton("🔙 BACK TO ADMIN PANEL", callback_data="admin_back"))
     return markup
 
 # ==================== 🚀 COMMAND HANDLERS ====================
@@ -420,11 +496,48 @@ def send_welcome(message):
             f"{em('bolt', p)} <b>20+ ULTRA-FAST LOOKUP APIS UNLOCKED</b>\n"
             f"🤖 <b>SMART AI CHAT :</b> DIRECT MESSAGE KAREIN BAAT KARNE KE LIYE\n"
             f"{em('mic', p)} <b>AI VOICE ASSISTANT :</b> ENABLE FOR AUDIO REPORTS\n"
+            f"{em('shield', p)} <b>AUTO-CLEAN :</b> RESULTS AUTO-DELETE IN {AUTO_DELETE_SECONDS}s\n"
             f"{em('verify', p)} <b>STATUS :</b> <b>ONLINE &amp; READY</b>"
             f"{admin_footer(p)}"
             f"</blockquote>"
         )
     send_vip_photo(message.chat.id, WELCOME_3D_PHOTO, build_welcome_caption, reply_to_id=message.message_id, markup=user_main_markup(user_id))
+
+@bot.message_handler(commands=['help'])
+def send_help(message):
+    send_vip_message(
+        message.chat.id,
+        lambda p: (
+            f"<blockquote>"
+            f"{em('star', p)} <b>VIP BOT COMMANDS &amp; HELP</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"• <b>/start</b> — मेन मेनू और सभी टूल्स खोलें\n"
+            f"• <b>/support</b> — सीधे एडमिन ({DEVELOPER_TAG}) को मैसेज भेजें\n"
+            f"• <b>/clear</b> — AI चैट की पुरानी मेमोरी साफ करें\n"
+            f"• <b>/help</b> — यह हेल्प गाइड देखें"
+            f"{admin_footer(p)}"
+            f"</blockquote>"
+        ),
+        reply_to_id=message.message_id
+    )
+
+@bot.message_handler(commands=['support'])
+def support_command(message):
+    user_id = message.from_user.id
+    user_states[user_id] = "waiting_admin_msg"
+    send_vip_message(
+        message.chat.id,
+        lambda p: (
+            f"<blockquote>"
+            f"{em('user', p)} <b>DIRECT MESSAGE TO ADMIN</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"अपना मैसेज अभी नीचे लिखें। वह सीधे एडमिन ({DEVELOPER_TAG}) के पास पहुँच जाएगा।\n"
+            f"<i>(रद्द करने के लिए /cancel लिखें)</i>"
+            f"{admin_footer(p)}"
+            f"</blockquote>"
+        ),
+        reply_to_id=message.message_id
+    )
 
 @bot.message_handler(commands=['clear'])
 def clear_ai_memory(message):
@@ -435,6 +548,30 @@ def clear_ai_memory(message):
 def test_join_preview(message):
     first_name = (message.from_user.first_name or "USER").upper()
     send_force_join_screen(message.chat.id, first_name, reply_to_id=message.message_id)
+
+@bot.message_handler(commands=['users'])
+def list_users_cmd(message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    send_users_list(message.chat.id)
+
+def send_users_list(chat_id):
+    cursor.execute("SELECT first_name, username, user_id FROM users")
+    rows = cursor.fetchall()
+    total = len(rows)
+    if total == 0:
+        bot.send_message(chat_id, "⚠️ अभी कोई यूज़र रजिस्टर्ड नहीं है।")
+        return
+    text_block = f"<blockquote>👥 <b>TOTAL REGISTERED USERS: {total}</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
+    for idx, (fname, uname, uid) in enumerate(rows, 1):
+        c_name = html.escape(fname or "USER")
+        c_user = f"@{uname}" if uname and uname != "None" else "No Username"
+        text_block += f"{idx}. <b>{c_name}</b> | {c_user} (<code>{uid}</code>)\n"
+        if idx % 40 == 0:
+            bot.send_message(chat_id, text_block + "</blockquote>", parse_mode='HTML', disable_web_page_preview=True)
+            text_block = "<blockquote>"
+    if text_block != "<blockquote>":
+        bot.send_message(chat_id, text_block + admin_footer(False) + "</blockquote>", parse_mode='HTML', disable_web_page_preview=True)
 
 @bot.message_handler(commands=['admin'])
 def admin_panel(message):
@@ -453,7 +590,7 @@ def admin_panel(message):
             f"╔══════════════════════╗\n"
             f"   👑 <b>ADMIN CONTROL PANEL</b>\n"
             f"╚══════════════════════╝\n\n"
-            f"⚡ <b>MANAGE BOT SETTINGS &amp; BROADCASTS BELOW:</b>"
+            f"⚡ <b>MANAGE APIS, USERS &amp; BROADCASTS BELOW:</b>"
             f"{admin_footer(False)}"
             f"</blockquote>"
         ),
@@ -528,6 +665,66 @@ def handle_callbacks(call):
         bot.answer_callback_query(call.id, "Showing Force-Join Preview...")
         send_force_join_screen(call.message.chat.id, first_name)
 
+    elif call.data == "admin_manage_apis":
+        if user_id != ADMIN_ID:
+            return
+        bot.answer_callback_query(call.id)
+        bot.edit_message_text(
+            f"<blockquote>⚡ <b>API MANAGER PANEL</b>\n━━━━━━━━━━━━━━━━━━━━━━\nयहाँ से किसी भी API को तुरंत 🟢 ON या 🔴 OFF करें:{admin_footer(False)}</blockquote>",
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+            reply_markup=api_manager_markup(),
+            parse_mode='HTML',
+            disable_web_page_preview=True
+        )
+
+    elif call.data.startswith("toggle_api_"):
+        if user_id != ADMIN_ID:
+            return
+        api_key = call.data.replace("toggle_api_", "")
+        new_state = toggle_api_status(api_key)
+        status_str = "🟢 ON" if new_state == 1 else "🔴 OFF"
+        bot.answer_callback_query(call.id, f"{API_CONFIG[api_key]['name']} is now {status_str}")
+        try:
+            bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=api_manager_markup())
+        except Exception:
+            pass
+
+    elif call.data == "admin_back":
+        if user_id != ADMIN_ID:
+            return
+        bot.answer_callback_query(call.id)
+        bot.edit_message_text(
+            f"<blockquote>╔══════════════════════╗\n   👑 <b>ADMIN CONTROL PANEL</b>\n╚══════════════════════╝\n\n⚡ <b>MANAGE APIS, USERS &amp; BROADCASTS BELOW:</b>{admin_footer(False)}</blockquote>",
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+            reply_markup=admin_panel_markup(),
+            parse_mode='HTML',
+            disable_web_page_preview=True
+        )
+
+    elif call.data == "admin_users":
+        if user_id != ADMIN_ID:
+            return
+        bot.answer_callback_query(call.id, "Fetching user list...")
+        send_users_list(call.message.chat.id)
+
+    elif call.data == "msg_admin":
+        user_states[user_id] = "waiting_admin_msg"
+        bot.answer_callback_query(call.id)
+        send_vip_message(
+            call.message.chat.id,
+            lambda p: (
+                f"<blockquote>"
+                f"{em('user', p)} <b>DIRECT MESSAGE TO ADMIN</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"अपना मैसेज लिखें—वह सीधे एडमिन ({DEVELOPER_TAG}) के पास पहुँच जाएगा।\n"
+                f"<i>(रद्द करने के लिए /cancel लिखें)</i>"
+                f"{admin_footer(p)}"
+                f"</blockquote>"
+            )
+        )
+
     elif call.data == "toggle_ai":
         if user_id in ai_disabled_users:
             ai_disabled_users.remove(user_id)
@@ -571,6 +768,10 @@ def handle_callbacks(call):
             return
 
         service_key = call.data.replace("svc_", "")
+        if not is_api_active(service_key) and user_id != ADMIN_ID:
+            bot.answer_callback_query(call.id, "❌ यह सर्विस अभी एडमिन द्वारा अस्थाई रूप से बंद (OFF) है।", show_alert=True)
+            return
+
         if service_key in API_CONFIG:
             user_states[user_id] = f"waiting_{service_key}"
             bot.answer_callback_query(call.id)
@@ -599,11 +800,19 @@ def handle_callbacks(call):
     elif call.data == "admin_stats":
         if user_id != ADMIN_ID:
             return
-        u_count, s_count = get_stats()
+        u_count, s_count, c_count, uptime_str = get_stats()
         bot.answer_callback_query(call.id)
         send_vip_message(
             call.message.chat.id,
-            lambda p: f"<blockquote>{em('bolt', p)} <b>BOT LIVE STATS</b>\n━━━━━━━━━━━━━━━━━━━━━━\n👥 <b>TOTAL USERS :</b> <code>{u_count}</code>\n🔍 <b>TOTAL SEARCHES :</b> <code>{s_count}</code>{admin_footer(p)}</blockquote>"
+            lambda p: (
+                f"<blockquote>{em('bolt', p)} <b>BOT LIVE STATS</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"👥 <b>TOTAL USERS :</b> <code>{u_count}</code>\n"
+                f"🔍 <b>TOTAL SEARCHES :</b> <code>{s_count}</code>\n"
+                f"⚡ <b>CACHED RECORDS :</b> <code>{c_count}</code>\n"
+                f"⏱️ <b>SERVER UPTIME :</b> <code>{uptime_str}</code>"
+                f"{admin_footer(p)}</blockquote>"
+            )
         )
 
     elif call.data == "admin_toggle_maint":
@@ -619,13 +828,28 @@ def handle_callbacks(call):
     elif call.data == "close_panel":
         bot.delete_message(call.message.chat.id, call.message.message_id)
 
-# ==================== 📨 TEXT, AI CHAT & API EXECUTION HANDLER ====================
+# ==================== 📨 TEXT, AI CHAT, ADMIN CHAT & API EXECUTION HANDLER ====================
 @bot.message_handler(func=lambda message: True)
 def handle_text_inputs(message):
     user_id = message.from_user.id
     first_name = (message.from_user.first_name or "USER").upper()
     username = f"@{message.from_user.username}" if message.from_user.username else "No Username"
     add_user(user_id, message.from_user.username, first_name)
+
+    if user_id == ADMIN_ID and message.reply_to_message:
+        target_uid = admin_reply_map.get(message.reply_to_message.message_id)
+        if target_uid:
+            try:
+                bot.send_message(
+                    target_uid,
+                    f"<blockquote>{em('crown', False)} <b>ADMIN REPLY ({DEVELOPER_TAG}):</b>\n━━━━━━━━━━━━━━━━━━━━━━\n{html.escape(message.text)}{admin_footer(False)}</blockquote>",
+                    parse_mode='HTML',
+                    disable_web_page_preview=True
+                )
+                bot.reply_to(message, "✅ <b>जवाब यूज़र को भेज दिया गया!</b>", parse_mode='HTML')
+            except Exception as e:
+                bot.reply_to(message, f"❌ भेजने में त्रुटि: {e}")
+            return
 
     if maintenance_enabled() and user_id != ADMIN_ID:
         send_vip_message(
@@ -642,7 +866,35 @@ def handle_text_inputs(message):
     text_input = message.text.strip()
     state = user_states.get(user_id)
 
-    # 🤖 अगर कोई सर्विस बटन नहीं दबाया है तो SMART AI ASSISTANT बात करेगा
+    if text_input.lower() == "/cancel" and state:
+        user_states.pop(user_id, None)
+        bot.reply_to(message, "❌ Action cancelled.")
+        return
+
+    if state == "waiting_admin_msg":
+        user_states.pop(user_id, None)
+        try:
+            fwd = bot.send_message(
+                ADMIN_ID,
+                (
+                    f"<blockquote>"
+                    f"📩 <b>NEW MESSAGE FROM MEMBER</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━━━━━\n"
+                    f"👤 <b>NAME :</b> <a href='tg://user?id={user_id}'><b>{first_name}</b></a>\n"
+                    f"🔗 <b>USER :</b> {username} (<code>{user_id}</code>)\n"
+                    f"💬 <b>MSG :</b> {html.escape(text_input)}\n\n"
+                    f"<i>(इस मैसेज पर Reply करके सीधे यूज़र को जवाब दें)</i>"
+                    f"</blockquote>"
+                ),
+                parse_mode='HTML',
+                disable_web_page_preview=True
+            )
+            admin_reply_map[fwd.message_id] = user_id
+            bot.reply_to(message, "✅ <b>आपका मैसेज एडमिन को भेज दिया गया है!</b> जल्द ही रिप्लाई मिलेगा।", parse_mode='HTML')
+        except Exception as e:
+            bot.reply_to(message, f"❌ Error sending message: {e}")
+        return
+
     if not state:
         if user_id not in ai_disabled_users:
             bot.send_chat_action(message.chat.id, 'typing')
@@ -671,7 +923,6 @@ def handle_text_inputs(message):
             )
         return
 
-    # 🔍 अगर किसी API सर्विस का इनपुट आया है
     service_key = state.replace("waiting_", "")
     user_states.pop(user_id, None)
     increment_search()
@@ -685,7 +936,6 @@ def handle_text_inputs(message):
         reply_to_id=message.message_id
     )
 
-    # 👑 ADMIN REAL-TIME ALERT (Clickable Profile Link ke saath)
     if ADMIN_ID:
         try:
             bot.send_message(
@@ -719,16 +969,26 @@ def handle_text_inputs(message):
         return
 
     try:
-        url = target_api.format(query=text_input)
-        response = requests.get(url, timeout=15)
+        cached_data = get_cached_result(service_key, text_input)
         parsed_json = None
-        try:
-            parsed_json = response.json()
-            result_display = json.dumps(parsed_json, indent=2, ensure_ascii=False)
-        except Exception:
-            result_display = response.text
+        if cached_data:
+            result_display = cached_data
+            try:
+                parsed_json = json.loads(cached_data)
+            except Exception:
+                pass
+        else:
+            url = target_api.format(query=text_input)
+            response = requests.get(url, timeout=15)
+            try:
+                parsed_json = response.json()
+                result_display = json.dumps(parsed_json, indent=2, ensure_ascii=False)
+            except Exception:
+                result_display = response.text
+            save_cached_result(service_key, text_input, result_display)
 
         def build_result_caption(p):
+            timer_note = f"\n⏳ <i>Auto-deletes in {AUTO_DELETE_SECONDS}s</i>" if user_id != ADMIN_ID else ""
             return (
                 f"<blockquote>"
                 f"╔══════════════════════╗\n"
@@ -737,16 +997,22 @@ def handle_text_inputs(message):
                 f"{em('user', p)} <b>QUERIED BY :</b> <a href='tg://user?id={user_id}'><b>{first_name}</b></a>\n"
                 f"{em('search', p)} <b>INPUT :</b> <code>{text_input}</code>\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"<pre>{html.escape(result_display[:800])}</pre>"
+                f"<pre>{html.escape(result_display[:800])}</pre>{timer_note}"
                 f"{admin_footer(p)}"
                 f"</blockquote>"
             )
 
-        send_vip_photo(message.chat.id, RESULT_3D_PHOTO, build_result_caption, reply_to_id=message.message_id, markup=user_main_markup(user_id))
+        sent_photo = send_vip_photo(message.chat.id, RESULT_3D_PHOTO, build_result_caption, reply_to_id=message.message_id, markup=user_main_markup(user_id))
         
+        if sent_photo and user_id != ADMIN_ID:
+            auto_delete_msg(sent_photo.chat.id, sent_photo.message_id, AUTO_DELETE_SECONDS)
+            auto_delete_msg(message.chat.id, message.message_id, AUTO_DELETE_SECONDS)
+
         if user_id in voice_enabled_users:
             spoken_report = extract_summary_for_voice(service_name, text_input, parsed_json)
-            send_voice_summary(message.chat.id, spoken_report, caption=f"🎙️ <b>Voice Assistant Report:</b> {service_name}")
+            v_msg = send_voice_summary(message.chat.id, spoken_report, caption=f"🎙️ <b>Voice Assistant Report:</b> {service_name}")
+            if v_msg and user_id != ADMIN_ID:
+                auto_delete_msg(v_msg.chat.id, v_msg.message_id, AUTO_DELETE_SECONDS)
 
         try:
             bot.delete_message(chat_id=message.chat.id, message_id=loading_msg.message_id)
@@ -769,5 +1035,3 @@ if __name__ == "__main__":
         pass
     print("Ultra-VIP Bot is starting...")
     bot.infinity_polling(none_stop=True, skip_pending=True)
-
-
