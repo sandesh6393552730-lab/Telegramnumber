@@ -44,6 +44,7 @@ def view_report(report_id):
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
         <title>{{ service_name }} - VIP Report</title>
+        <script src="https://telegram.org/js/telegram-web-app.js"></script>
         <style>
             * { box-sizing: border-box; margin: 0; padding: 0; }
             body { background: #0a0e17; color: #e2e8f0; font-family: 'Segoe UI', sans-serif; padding: 16px; }
@@ -67,6 +68,10 @@ def view_report(report_id):
             <div class="footer">👑 ADMIN: {{ admin_name }} ({{ admin_tag }})</div>
         </div>
         <script>
+            if (window.Telegram && window.Telegram.WebApp) {
+                window.Telegram.WebApp.ready();
+                window.Telegram.WebApp.expand();
+            }
             function copyData() {
                 const txt = document.getElementById('rawData').innerText;
                 navigator.clipboard.writeText(txt).then(() => {
@@ -126,7 +131,7 @@ ADMIN_PROFILE_URL = "https://t.me/SANDESH870"
 # Render/Public URL (Telegram Mini App के लिए)
 PUBLIC_BASE_URL = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
 
-AUTO_DELETE_SECONDS = 15  # डिफ़ॉल्ट टाइमर (एडमिन पैनल से कभी भी बदल सकते हैं: 15s / 30s / 60s / OFF)
+AUTO_DELETE_SECONDS = 15
 
 user_chat_history = {}
 ai_disabled_users = set()
@@ -155,6 +160,7 @@ CHANNELS = [
         "id": -1002589313551
     }
 ]
+CHANNEL_IDS = {ch["id"] for ch in CHANNELS}
 
 # ✨ ULTRA PREMIUM CUSTOM EMOJI IDS
 PREMIUM_EMOJIS = {
@@ -361,8 +367,35 @@ cursor.execute("INSERT OR IGNORE INTO stats (id, total_searches) VALUES (1, 0)")
 cursor.execute("CREATE TABLE IF NOT EXISTS bot_settings (setting TEXT PRIMARY KEY, value TEXT NOT NULL)")
 cursor.execute("INSERT OR IGNORE INTO bot_settings (setting, value) VALUES ('maintenance', '0')")
 cursor.execute("INSERT OR IGNORE INTO bot_settings (setting, value) VALUES ('auto_delete', ?)", (str(AUTO_DELETE_SECONDS),))
+cursor.execute("INSERT OR IGNORE INTO bot_settings (setting, value) VALUES ('coin_system', '1')")
+cursor.execute("INSERT OR IGNORE INTO bot_settings (setting, value) VALUES ('referral_system', '1')")
+cursor.execute("INSERT OR IGNORE INTO bot_settings (setting, value) VALUES ('ads_enabled', '0')")
+cursor.execute("INSERT OR IGNORE INTO bot_settings (setting, value) VALUES ('ad_text', '🔥 Sponsored: Join @SANDESH_VIP_MOD02 for VIP tools!')")
 cursor.execute("CREATE TABLE IF NOT EXISTS api_status (api_key TEXT PRIMARY KEY, is_active INTEGER DEFAULT 1)")
 cursor.execute("CREATE TABLE IF NOT EXISTS search_cache (service_key TEXT, query TEXT, result TEXT, PRIMARY KEY (service_key, query))")
+cursor.execute("""
+    CREATE TABLE IF NOT EXISTS redeem_keys (
+        code TEXT PRIMARY KEY,
+        coins INTEGER NOT NULL,
+        is_used INTEGER DEFAULT 0,
+        used_by INTEGER,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+""")
+conn.commit()
+
+# Safely add new economy/referral columns to existing users table
+for col_sql in [
+    "ALTER TABLE users ADD COLUMN coins INTEGER DEFAULT 10",
+    "ALTER TABLE users ADD COLUMN referred_by INTEGER",
+    "ALTER TABLE users ADD COLUMN ref_rewarded INTEGER DEFAULT 0",
+    "ALTER TABLE users ADD COLUMN is_penalized INTEGER DEFAULT 0",
+    "ALTER TABLE users ADD COLUMN total_searches INTEGER DEFAULT 0",
+]:
+    try:
+        cursor.execute(col_sql)
+    except Exception:
+        pass
 conn.commit()
 
 def init_api_status():
@@ -372,17 +405,35 @@ def init_api_status():
 
 init_api_status()
 
-def get_auto_delete_seconds():
-    cursor.execute("SELECT value FROM bot_settings WHERE setting = 'auto_delete'")
+def get_setting(name, default="0"):
+    cursor.execute("SELECT value FROM bot_settings WHERE setting = ?", (name,))
     row = cursor.fetchone()
+    return row[0] if row else default
+
+def set_setting(name, value):
+    cursor.execute("INSERT OR REPLACE INTO bot_settings (setting, value) VALUES (?, ?)", (name, str(value)))
+    conn.commit()
+
+def get_auto_delete_seconds():
     try:
-        return int(row[0]) if row else AUTO_DELETE_SECONDS
+        return int(get_setting('auto_delete', str(AUTO_DELETE_SECONDS)))
     except Exception:
         return AUTO_DELETE_SECONDS
 
 def set_auto_delete_seconds(sec):
-    cursor.execute("INSERT OR REPLACE INTO bot_settings (setting, value) VALUES ('auto_delete', ?)", (str(sec),))
-    conn.commit()
+    set_setting('auto_delete', str(sec))
+
+def coin_system_enabled():
+    return get_setting('coin_system', '1') == '1'
+
+def referral_system_enabled():
+    return get_setting('referral_system', '1') == '1'
+
+def ads_enabled():
+    return get_setting('ads_enabled', '0') == '1'
+
+def get_ad_text():
+    return get_setting('ad_text', '🔥 Sponsored: Join @SANDESH_VIP_MOD02 for VIP tools!')
 
 def is_api_active(api_key):
     cursor.execute("SELECT is_active FROM api_status WHERE api_key = ?", (api_key,))
@@ -407,27 +458,41 @@ def save_cached_result(service_key, query, result_text):
     conn.commit()
 
 def maintenance_enabled():
-    cursor.execute("SELECT value FROM bot_settings WHERE setting = 'maintenance'")
-    row = cursor.fetchone()
-    return bool(row and row[0] == "1")
+    return get_setting('maintenance', '0') == '1'
 
 def set_maintenance(enabled):
-    cursor.execute("INSERT OR REPLACE INTO bot_settings (setting, value) VALUES ('maintenance', ?)", ("1" if enabled else "0",))
+    set_setting('maintenance', '1' if enabled else '0')
+
+def add_user(user_id, username, first_name, referred_by=None):
+    cursor.execute("SELECT user_id FROM users WHERE user_id = ?", (user_id,))
+    exists = cursor.fetchone()
+    if not exists:
+        ref_val = referred_by if (referred_by and referred_by != user_id) else None
+        cursor.execute(
+            "INSERT INTO users (user_id, username, first_name, coins, referred_by, ref_rewarded, is_penalized, total_searches) VALUES (?, ?, ?, 10, ?, 0, 0, 0)",
+            (user_id, username or "None", first_name or "User", ref_val)
+        )
+    else:
+        cursor.execute("UPDATE users SET username = ?, first_name = ? WHERE user_id = ?",
+                       (username or "None", first_name or "User", user_id))
     conn.commit()
 
-def add_user(user_id, username, first_name):
-    cursor.execute("INSERT OR IGNORE INTO users (user_id, username, first_name) VALUES (?, ?, ?)",
-                   (user_id, username or "None", first_name or "User"))
-    cursor.execute("UPDATE users SET username = ?, first_name = ? WHERE user_id = ?",
-                   (username or "None", first_name or "User", user_id))
+def get_user_data(user_id):
+    cursor.execute("SELECT user_id, username, first_name, coins, referred_by, ref_rewarded, is_penalized, total_searches FROM users WHERE user_id = ?", (user_id,))
+    return cursor.fetchone()
+
+def update_coins(user_id, delta):
+    cursor.execute("UPDATE users SET coins = COALESCE(coins, 0) + ? WHERE user_id = ?", (delta, user_id))
     conn.commit()
 
 def get_all_users():
     cursor.execute("SELECT user_id FROM users")
     return [row[0] for row in cursor.fetchall()]
 
-def increment_search():
+def increment_search(user_id=None):
     cursor.execute("UPDATE stats SET total_searches = total_searches + 1 WHERE id = 1")
+    if user_id:
+        cursor.execute("UPDATE users SET total_searches = COALESCE(total_searches, 0) + 1 WHERE user_id = ?", (user_id,))
     conn.commit()
 
 def get_stats():
@@ -437,13 +502,15 @@ def get_stats():
     total_searches = cursor.fetchone()[0]
     cursor.execute("SELECT COUNT(*) FROM search_cache")
     cached_count = cursor.fetchone()[0]
+    cursor.execute("SELECT COUNT(*) FROM redeem_keys WHERE is_used = 0")
+    unused_keys = cursor.fetchone()[0]
     uptime_sec = int(time.time() - BOT_START_TIME)
     hours, rem = divmod(uptime_sec, 3600)
     minutes, seconds = divmod(rem, 60)
     uptime_str = f"{hours}h {minutes}m {seconds}s"
-    return total_users, total_searches, cached_count, uptime_str
+    return total_users, total_searches, cached_count, unused_keys, uptime_str
 
-# ==================== 🛡️ STRICT FORCE JOIN CHECK ====================
+# ==================== 🛡️ STRICT FORCE JOIN & ANTI-CHEAT ====================
 def check_all_joined(user_id, force_check_admin=False):
     if user_id == ADMIN_ID and not force_check_admin:
         return True
@@ -456,6 +523,57 @@ def check_all_joined(user_id, force_check_admin=False):
             print(f"[Force-Join Check Warning] {ch['name']} ({ch['id']}): {e}")
             return False
     return True
+
+def reward_referrer_if_eligible(user_id):
+    user = get_user_data(user_id)
+    if not user:
+        return
+    referred_by, ref_rewarded = user[4], user[5]
+    if referred_by and ref_rewarded == 0 and referral_system_enabled():
+        cursor.execute("UPDATE users SET ref_rewarded = 1, is_penalized = 0 WHERE user_id = ?", (user_id,))
+        conn.commit()
+        update_coins(referred_by, 10)
+        try:
+            bot.send_message(
+                referred_by,
+                f"<blockquote>🎉 <b>+10 COINS EARNED!</b>\nAapke referral ne sabhi 3 channels join kar liye hain.{admin_footer(False)}</blockquote>",
+                parse_mode='HTML',
+                disable_web_page_preview=True
+            )
+        except Exception:
+            pass
+
+# 🚨 ANTI-CHEAT: Track channel leave across all 3 channels (-10 coins to referrer, can go negative)
+@bot.chat_member_handler()
+def handle_channel_leave(update: types.ChatMemberUpdated):
+    try:
+        if update.chat.id not in CHANNEL_IDS:
+            return
+        user_id = update.new_chat_member.user.id
+        old_status = update.old_chat_member.status
+        new_status = update.new_chat_member.status
+
+        user = get_user_data(user_id)
+        if not user:
+            return
+        referred_by, ref_rewarded, is_penalized = user[4], user[5], user[6]
+
+        if old_status in ('member', 'administrator', 'creator') and new_status in ('left', 'kicked'):
+            if referred_by and ref_rewarded == 1 and is_penalized == 0:
+                cursor.execute("UPDATE users SET is_penalized = 1, ref_rewarded = 0 WHERE user_id = ?", (user_id,))
+                conn.commit()
+                update_coins(referred_by, -10)
+                try:
+                    bot.send_message(
+                        referred_by,
+                        f"<blockquote>⚠️ <b>-10 COINS PENALTY!</b>\nAapke refer kiye hue ek user ne channel leave kar diya hai.{admin_footer(False)}</blockquote>",
+                        parse_mode='HTML',
+                        disable_web_page_preview=True
+                    )
+                except Exception:
+                    pass
+    except Exception as e:
+        print(f"[Chat Member Leave Error]: {e}")
 
 def make_btn(text, callback_data=None, url=None, style=None):
     try:
@@ -511,6 +629,11 @@ def user_main_markup(user_id=None):
         else:
             markup.add(buttons[i])
 
+    # Economy & Referral buttons
+    b_coins = make_btn("💰 MY COINS", callback_data="my_coins", style="success")
+    b_redeem = make_btn("🎁 REDEEM KEY", callback_data="redeem_key", style="primary")
+    b_ref = make_btn("🔗 REFERRAL LINK", callback_data="my_referral", style="primary")
+
     ai_status = "🤖 AI CHAT: ON" if (user_id not in ai_disabled_users) else "🤖 AI CHAT: OFF"
     voice_status = "🎙️ VOICE: ON" if (user_id in voice_enabled_users) else "🎙️ VOICE: OFF"
     b_ai = make_btn(ai_status, callback_data="toggle_ai", style="success")
@@ -518,6 +641,8 @@ def user_main_markup(user_id=None):
     b_support = make_btn("💬 MESSAGE ADMIN (DIRECT)", callback_data="msg_admin", style="success")
     b_contact = make_btn(f"👑 ADMIN ({DEVELOPER_TAG})", url=ADMIN_PROFILE_URL, style="primary")
     b_chan = make_btn("📢 OFFICIAL CHANNEL", url=CHANNELS[0]["url"], style="primary")
+    markup.add(b_coins, b_redeem)
+    markup.add(b_ref)
     markup.add(b_ai, b_voice)
     markup.add(b_support)
     markup.add(b_contact, b_chan)
@@ -527,6 +652,15 @@ def admin_panel_markup():
     markup = types.InlineKeyboardMarkup(row_width=2)
     b1 = types.InlineKeyboardButton("📊 STATS", callback_data="admin_stats")
     b2 = types.InlineKeyboardButton("📢 BROADCAST", callback_data="admin_broadcast")
+    coin_text = "🪙 COINS: ON" if coin_system_enabled() else "🪙 COINS: OFF"
+    ref_text = "🔗 REF: ON" if referral_system_enabled() else "🔗 REF: OFF"
+    b_coin = types.InlineKeyboardButton(coin_text, callback_data="admin_toggle_coin")
+    b_ref = types.InlineKeyboardButton(ref_text, callback_data="admin_toggle_ref")
+    b_addc = types.InlineKeyboardButton("➕ ADD COINS", callback_data="admin_add_coins")
+    b_genk = types.InlineKeyboardButton("🔑 GEN KEY", callback_data="admin_gen_key")
+    ads_text = "📢 ADS: ON" if ads_enabled() else "📢 ADS: OFF"
+    b_ads = types.InlineKeyboardButton(ads_text, callback_data="admin_toggle_ads")
+    b_setad = types.InlineKeyboardButton("📝 SET AD", callback_data="admin_set_ad")
     status_text = "🔴 MAINT: ON" if maintenance_enabled() else "🟢 MAINT: OFF"
     b3 = types.InlineKeyboardButton(status_text, callback_data="admin_toggle_maint")
     b4 = types.InlineKeyboardButton("⚡ MANAGE APIS", callback_data="admin_manage_apis")
@@ -539,6 +673,9 @@ def admin_panel_markup():
     b9 = types.InlineKeyboardButton("🔒 TEST JOIN UI", callback_data="admin_test_join")
     b10 = types.InlineKeyboardButton("❌ CLOSE", callback_data="close_panel")
     markup.add(b1, b2)
+    markup.add(b_coin, b_ref)
+    markup.add(b_addc, b_genk)
+    markup.add(b_ads, b_setad)
     markup.add(b3, b4)
     markup.add(b5, b6)
     markup.add(b7, b8)
@@ -565,7 +702,17 @@ def api_manager_markup():
 def send_welcome(message):
     user_id = message.from_user.id
     first_name = (message.from_user.first_name or "USER").upper()
-    add_user(user_id, message.from_user.username, first_name)
+    args = message.text.split()
+    referred_by = None
+    if len(args) > 1 and args[1].startswith("ref_"):
+        try:
+            ref_id = int(args[1].replace("ref_", ""))
+            if ref_id != user_id:
+                referred_by = ref_id
+        except ValueError:
+            pass
+
+    add_user(user_id, message.from_user.username, first_name, referred_by)
 
     if maintenance_enabled() and user_id != ADMIN_ID:
         send_vip_message(
@@ -579,6 +726,7 @@ def send_welcome(message):
         send_force_join_screen(message.chat.id, first_name, reply_to_id=message.message_id)
         return
 
+    reward_referrer_if_eligible(user_id)
     user_states.pop(user_id, None)
     t_sec = get_auto_delete_seconds()
     def build_welcome_caption(p):
@@ -591,6 +739,7 @@ def send_welcome(message):
             f"{em('star', p)} <b>WELCOME, <a href='tg://user?id={user_id}'>{html.escape(first_name)}</a>!</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"{em('bolt', p)} <b>20+ ULTRA-FAST LOOKUP APIS UNLOCKED</b>\n"
+            f"🪙 <b>COIN RULE :</b> 10 COINS = 10 SEARCHES\n"
             f"🤖 <b>SMART AI CHAT :</b> DIRECT MESSAGE KAREIN\n"
             f"{em('mic', p)} <b>AI VOICE ASSISTANT :</b> AUDIO REPORTS\n"
             f"{t_l}"
@@ -671,11 +820,11 @@ def send_users_list(chat_id):
         bot.send_message(chat_id, text_block + admin_footer(False) + "</blockquote>", parse_mode='HTML', disable_web_page_preview=True)
 
 def export_users_csv(chat_id):
-    cursor.execute("SELECT user_id, username, first_name FROM users")
+    cursor.execute("SELECT user_id, username, first_name, coins, total_searches FROM users")
     rows = cursor.fetchall()
     output = StringIO()
     writer = csv.writer(output)
-    writer.writerow(["User ID", "Username", "First Name"])
+    writer.writerow(["User ID", "Username", "First Name", "Coins", "Total Searches"])
     for r in rows:
         writer.writerow(r)
     bio = BytesIO(output.getvalue().encode('utf-8'))
@@ -698,7 +847,7 @@ def admin_panel(message):
             f"╔══════════════════════╗\n"
             f"   👑 <b>ADMIN CONTROL PANEL</b>\n"
             f"╚══════════════════════╝\n\n"
-            f"⚡ <b>MANAGE APIS, TIMER, USERS &amp; BROADCASTS:</b>"
+            f"⚡ <b>MANAGE COINS, REFERRALS, ADS, APIS &amp; BROADCASTS:</b>"
             f"{admin_footer(False)}"
             f"</blockquote>"
         ),
@@ -740,6 +889,68 @@ def process_broadcast(message):
         disable_web_page_preview=True
     )
 
+def process_admin_add_coins(message):
+    if message.text == "/cancel":
+        bot.reply_to(message, "❌ Cancelled.")
+        return
+    try:
+        parts = message.text.strip().split()
+        target_id = int(parts[0])
+        amount = int(parts[1])
+        add_user(target_id, "None", "User")
+        update_coins(target_id, amount)
+        bot.reply_to(message, f"✅ User <code>{target_id}</code> ko <b>{amount} coins</b> add kar diye gaye.", parse_mode='HTML')
+        try:
+            bot.send_message(target_id, f"🎉 Admin ne aapke account mein <b>{amount} coins</b> credit kiye hain!", parse_mode='HTML')
+        except Exception:
+            pass
+    except Exception:
+        bot.reply_to(message, "❌ Galat format! Sahi format: <code>USER_ID AMOUNT</code> (e.g. <code>123456789 50</code>)", parse_mode='HTML')
+
+def process_admin_gen_key(message):
+    if message.text == "/cancel":
+        bot.reply_to(message, "❌ Cancelled.")
+        return
+    try:
+        coins = int(message.text.strip())
+        code = "KEY-" + uuid.uuid4().hex[:8].upper()
+        cursor.execute("INSERT INTO redeem_keys (code, coins, is_used) VALUES (?, ?, 0)", (code, coins))
+        conn.commit()
+        bot.reply_to(
+            message,
+            f"✅ <b>Redeem Key Generated!</b>\n🔑 Key: <code>{code}</code>\n🪙 Value: <b>{coins} Coins</b>",
+            parse_mode='HTML'
+        )
+    except Exception:
+        bot.reply_to(message, "❌ Sirf number dalein (Example: <code>10</code>).", parse_mode='HTML')
+
+def process_admin_set_ad(message):
+    if message.text == "/cancel":
+        bot.reply_to(message, "❌ Cancelled.")
+        return
+    set_setting("ad_text", message.text.strip())
+    bot.reply_to(message, f"✅ <b>Ad Text Updated!</b>\n\n{html.escape(message.text.strip())}", parse_mode='HTML')
+
+def process_redeem_key(message):
+    if message.text == "/cancel":
+        bot.reply_to(message, "❌ Cancelled.")
+        return
+    code = message.text.strip().upper()
+    cursor.execute("SELECT coins, is_used FROM redeem_keys WHERE code = ?", (code,))
+    row = cursor.fetchone()
+    if not row:
+        bot.reply_to(message, "❌ Invalid Redeem Key.")
+        return
+    coins, is_used = row
+    if is_used:
+        bot.reply_to(message, "❌ Yeh key pehle hi use ho chuki hai.")
+        return
+    cursor.execute("UPDATE redeem_keys SET is_used = 1, used_by = ? WHERE code = ?", (message.from_user.id, code))
+    conn.commit()
+    add_user(message.from_user.id, message.from_user.username, (message.from_user.first_name or "USER").upper())
+    update_coins(message.from_user.id, coins)
+    bot.reply_to(message, f"✅ Key redeemed! Aapke balance mein <b>+{coins} coins</b> add ho gaye.", parse_mode='HTML')
+
 # ==================== 🔘 CALLBACK HANDLERS ====================
 @bot.callback_query_handler(func=lambda call: True)
 def handle_callbacks(call):
@@ -748,6 +959,7 @@ def handle_callbacks(call):
 
     if call.data == "verify_channels":
         if check_all_joined(user_id):
+            reward_referrer_if_eligible(user_id)
             bot.answer_callback_query(call.id, "✅ VERIFICATION SUCCESSFUL! ACCESS GRANTED.")
             try:
                 bot.delete_message(call.message.chat.id, call.message.message_id)
@@ -769,13 +981,99 @@ def handle_callbacks(call):
         else:
             bot.answer_callback_query(call.id, "❌ ACCESS DENIED! PEHLE TEENO CHANNELS JOIN KAREIN!", show_alert=True)
 
+    elif call.data == "my_coins":
+        add_user(user_id, call.from_user.username, first_name)
+        u = get_user_data(user_id)
+        coins = u[3] if u and u[3] is not None else 0
+        searches = u[7] if u and u[7] is not None else 0
+        c_status = "ON" if coin_system_enabled() else "OFF (FREE)"
+        bot.answer_callback_query(call.id)
+        send_vip_message(
+            call.message.chat.id,
+            lambda p: (
+                f"<blockquote>"
+                f"{em('star', p)} <b>MY WALLET</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"{em('user', p)} <b>USER ID :</b> <code>{user_id}</code>\n"
+                f"🪙 <b>COINS :</b> <b>{coins}</b>\n"
+                f"{em('search', p)} <b>MY SEARCHES :</b> <b>{searches}</b>\n"
+                f"⚙️ <b>COIN SYSTEM :</b> <b>{c_status}</b>"
+                f"{admin_footer(p)}"
+                f"</blockquote>"
+            )
+        )
+
+    elif call.data == "redeem_key":
+        bot.answer_callback_query(call.id)
+        msg = bot.send_message(call.message.chat.id, "🎁 Apni <b>Redeem Key</b> bhejein (Type /cancel to abort):", parse_mode='HTML')
+        bot.register_next_step_handler(msg, process_redeem_key)
+
+    elif call.data == "my_referral":
+        if not referral_system_enabled():
+            bot.answer_callback_query(call.id, "⚠️ Referral system abhi OFF hai.", show_alert=True)
+            return
+        me = bot.get_me()
+        ref_link = f"https://t.me/{me.username}?start=ref_{user_id}"
+        bot.answer_callback_query(call.id)
+        send_vip_message(
+            call.message.chat.id,
+            lambda p: (
+                f"<blockquote>"
+                f"{em('rocket', p)} <b>YOUR REFERRAL LINK</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"<code>{ref_link}</code>\n\n"
+                f"• Friend teeno channels join karega = <b>+10 Coins</b>\n"
+                f"• Friend channel leave karega = <b>-10 Coins</b>"
+                f"{admin_footer(p)}"
+                f"</blockquote>"
+            )
+        )
+
+    elif call.data == "admin_toggle_coin":
+        if user_id != ADMIN_ID: return
+        set_setting("coin_system", "0" if coin_system_enabled() else "1")
+        bot.answer_callback_query(call.id, f"Coin System {'ON' if coin_system_enabled() else 'OFF'}")
+        try: bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=admin_panel_markup())
+        except Exception: pass
+
+    elif call.data == "admin_toggle_ref":
+        if user_id != ADMIN_ID: return
+        set_setting("referral_system", "0" if referral_system_enabled() else "1")
+        bot.answer_callback_query(call.id, f"Referral System {'ON' if referral_system_enabled() else 'OFF'}")
+        try: bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=admin_panel_markup())
+        except Exception: pass
+
+    elif call.data == "admin_toggle_ads":
+        if user_id != ADMIN_ID: return
+        set_setting("ads_enabled", "0" if ads_enabled() else "1")
+        bot.answer_callback_query(call.id, f"Ads System {'ON' if ads_enabled() else 'OFF'}")
+        try: bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=admin_panel_markup())
+        except Exception: pass
+
+    elif call.data == "admin_set_ad":
+        if user_id != ADMIN_ID: return
+        bot.answer_callback_query(call.id)
+        msg = bot.send_message(call.message.chat.id, "📝 Apna Sponsored Ad text/link bhejein (Type /cancel to abort):")
+        bot.register_next_step_handler(msg, process_admin_set_ad)
+
+    elif call.data == "admin_add_coins":
+        if user_id != ADMIN_ID: return
+        bot.answer_callback_query(call.id)
+        msg = bot.send_message(call.message.chat.id, "Send <code>USER_ID AMOUNT</code> (e.g. <code>123456789 50</code>) or /cancel:", parse_mode='HTML')
+        bot.register_next_step_handler(msg, process_admin_add_coins)
+
+    elif call.data == "admin_gen_key":
+        if user_id != ADMIN_ID: return
+        bot.answer_callback_query(call.id)
+        msg = bot.send_message(call.message.chat.id, "Kitne coins ki Redeem Key banani hai? Sirf number bhejein (e.g. <code>20</code>) or /cancel:", parse_mode='HTML')
+        bot.register_next_step_handler(msg, process_admin_gen_key)
+
     elif call.data == "admin_test_join":
         bot.answer_callback_query(call.id, "Showing Force-Join Preview...")
         send_force_join_screen(call.message.chat.id, first_name)
 
     elif call.data == "admin_manage_apis":
-        if user_id != ADMIN_ID:
-            return
+        if user_id != ADMIN_ID: return
         bot.answer_callback_query(call.id)
         bot.edit_message_text(
             f"<blockquote>⚡ <b>API MANAGER PANEL</b>\n━━━━━━━━━━━━━━━━━━━━━━\nयहाँ से किसी भी API को तुरंत 🟢 ON या 🔴 OFF करें:{admin_footer(False)}</blockquote>",
@@ -787,40 +1085,32 @@ def handle_callbacks(call):
         )
 
     elif call.data.startswith("toggle_api_"):
-        if user_id != ADMIN_ID:
-            return
+        if user_id != ADMIN_ID: return
         api_key = call.data.replace("toggle_api_", "")
         new_state = toggle_api_status(api_key)
         status_str = "🟢 ON" if new_state == 1 else "🔴 OFF"
         bot.answer_callback_query(call.id, f"{API_CONFIG[api_key]['name']} is now {status_str}")
-        try:
-            bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=api_manager_markup())
-        except Exception:
-            pass
+        try: bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=api_manager_markup())
+        except Exception: pass
 
     elif call.data == "admin_cycle_timer":
-        if user_id != ADMIN_ID:
-            return
+        if user_id != ADMIN_ID: return
         options = [15, 30, 60, 0]
         cur = get_auto_delete_seconds()
         nxt = options[(options.index(cur) + 1) % len(options)] if cur in options else 15
         set_auto_delete_seconds(nxt)
         lbl = f"{nxt}s" if nxt > 0 else "OFF"
         bot.answer_callback_query(call.id, f"Auto-Delete Timer set to: {lbl}")
-        try:
-            bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=admin_panel_markup())
-        except Exception:
-            pass
+        try: bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=admin_panel_markup())
+        except Exception: pass
 
     elif call.data == "admin_export_csv":
-        if user_id != ADMIN_ID:
-            return
+        if user_id != ADMIN_ID: return
         bot.answer_callback_query(call.id, "Generating CSV...")
         export_users_csv(call.message.chat.id)
 
     elif call.data == "admin_api_ping":
-        if user_id != ADMIN_ID:
-            return
+        if user_id != ADMIN_ID: return
         bot.answer_callback_query(call.id, "Checking APIs...")
         lines = ["<blockquote>📡 <b>LIVE API PING REPORT</b>\n━━━━━━━━━━━━━━━━━━━━━━"]
         for key, val in API_CONFIG.items():
@@ -839,11 +1129,10 @@ def handle_callbacks(call):
         bot.send_message(call.message.chat.id, "\n".join(lines), parse_mode='HTML', disable_web_page_preview=True)
 
     elif call.data == "admin_back":
-        if user_id != ADMIN_ID:
-            return
+        if user_id != ADMIN_ID: return
         bot.answer_callback_query(call.id)
         bot.edit_message_text(
-            f"<blockquote>╔══════════════════════╗\n   👑 <b>ADMIN CONTROL PANEL</b>\n╚══════════════════════╝\n\n⚡ <b>MANAGE APIS, TIMER, USERS &amp; BROADCASTS:</b>{admin_footer(False)}</blockquote>",
+            f"<blockquote>╔══════════════════════╗\n   👑 <b>ADMIN CONTROL PANEL</b>\n╚══════════════════════╝\n\n⚡ <b>MANAGE COINS, REFERRALS, ADS, APIS &amp; BROADCASTS:</b>{admin_footer(False)}</blockquote>",
             chat_id=call.message.chat.id,
             message_id=call.message.message_id,
             reply_markup=admin_panel_markup(),
@@ -852,8 +1141,7 @@ def handle_callbacks(call):
         )
 
     elif call.data == "admin_users":
-        if user_id != ADMIN_ID:
-            return
+        if user_id != ADMIN_ID: return
         bot.answer_callback_query(call.id, "Fetching user list...")
         send_users_list(call.message.chat.id)
 
@@ -876,31 +1164,26 @@ def handle_callbacks(call):
     elif call.data == "toggle_ai":
         if user_id in ai_disabled_users:
             ai_disabled_users.remove(user_id)
-            bot.answer_callback_query(call.id, "🤖 AI Chat Mode ON! Ab aap bot se kuch bhi pooch sakte hain.")
+            bot.answer_callback_query(call.id, "🤖 AI Chat Mode ON!")
         else:
             ai_disabled_users.add(user_id)
-            bot.answer_callback_query(call.id, "💤 AI Chat Mode OFF kar diya gaya.")
-        try:
-            bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=user_main_markup(user_id))
-        except Exception:
-            pass
+            bot.answer_callback_query(call.id, "💤 AI Chat Mode OFF.")
+        try: bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=user_main_markup(user_id))
+        except Exception: pass
 
     elif call.data == "toggle_voice":
         if user_id in voice_enabled_users:
             voice_enabled_users.remove(user_id)
-            bot.answer_callback_query(call.id, "🔇 Voice Assistant OFF kar diya gaya.")
+            bot.answer_callback_query(call.id, "🔇 Voice Assistant OFF.")
         else:
             voice_enabled_users.add(user_id)
-            bot.answer_callback_query(call.id, "🎙️ Voice Assistant ON! Ab har report audio mein bhi milegi.")
+            bot.answer_callback_query(call.id, "🎙️ Voice Assistant ON!")
             send_voice_summary(call.message.chat.id, f"नमस्ते {first_name}! आपका वॉयस असिस्टेंट सक्रिय हो गया है।", caption="🎙️ <b>Voice Information Assistant Active</b>")
-        try:
-            bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=user_main_markup(user_id))
-        except Exception:
-            pass
+        try: bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=user_main_markup(user_id))
+        except Exception: pass
 
     elif call.data == "admin_broadcast":
-        if user_id != ADMIN_ID:
-            return
+        if user_id != ADMIN_ID: return
         bot.answer_callback_query(call.id)
         msg = bot.send_message(call.message.chat.id, f"<blockquote>📢 <b>SEND BROADCAST MESSAGE:</b>\n(Type /cancel to stop){admin_footer(False)}</blockquote>", parse_mode='HTML', disable_web_page_preview=True)
         bot.register_next_step_handler(msg, process_broadcast)
@@ -938,9 +1221,8 @@ def handle_callbacks(call):
                 send_voice_summary(call.message.chat.id, f"कृपया {clean_name} के लिए अपना नंबर या आईडी दर्ज करें।", caption=f"🎙️ Voice Prompt: {clean_name}")
 
     elif call.data == "admin_stats":
-        if user_id != ADMIN_ID:
-            return
-        u_count, s_count, c_count, uptime_str = get_stats()
+        if user_id != ADMIN_ID: return
+        u_count, s_count, c_count, k_count, uptime_str = get_stats()
         bot.answer_callback_query(call.id)
         send_vip_message(
             call.message.chat.id,
@@ -950,20 +1232,18 @@ def handle_callbacks(call):
                 f"👥 <b>TOTAL USERS :</b> <code>{u_count}</code>\n"
                 f"🔍 <b>TOTAL SEARCHES :</b> <code>{s_count}</code>\n"
                 f"⚡ <b>CACHED RECORDS :</b> <code>{c_count}</code>\n"
+                f"🔑 <b>UNUSED KEYS :</b> <code>{k_count}</code>\n"
                 f"⏱️ <b>SERVER UPTIME :</b> <code>{uptime_str}</code>"
                 f"{admin_footer(p)}</blockquote>"
             )
         )
 
     elif call.data == "admin_toggle_maint":
-        if user_id != ADMIN_ID:
-            return
+        if user_id != ADMIN_ID: return
         set_maintenance(not maintenance_enabled())
         bot.answer_callback_query(call.id, "Maintenance status updated!")
-        try:
-            bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=admin_panel_markup())
-        except Exception:
-            pass
+        try: bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=admin_panel_markup())
+        except Exception: pass
 
     elif call.data == "close_panel":
         bot.delete_message(call.message.chat.id, call.message.message_id)
@@ -1056,9 +1336,24 @@ def handle_text_inputs(message):
             )
         return
 
+    # 🪙 Coin deduction check (10 Coins = 10 Searches)
+    if coin_system_enabled() and user_id != ADMIN_ID:
+        u = get_user_data(user_id)
+        coins = u[3] if u and u[3] is not None else 0
+        if coins < 1:
+            user_states.pop(user_id, None)
+            bot.reply_to(
+                message,
+                f"<blockquote>❌ <b>INSUFFICIENT COINS!</b>\nBalance: <b>{coins}</b> Coins (1 Search = 1 Coin).\nRefer karein ya Redeem Key use karein.{admin_footer(False)}</blockquote>",
+                parse_mode='HTML',
+                disable_web_page_preview=True
+            )
+            return
+        update_coins(user_id, -1)
+
     service_key = state.replace("waiting_", "")
     user_states.pop(user_id, None)
-    increment_search()
+    increment_search(user_id)
 
     svc_data = API_CONFIG.get(service_key, {})
     service_name = svc_data.get("name", service_key)
@@ -1131,8 +1426,8 @@ def handle_text_inputs(message):
 
         t_sec = get_auto_delete_seconds()
         timer_note = f"\n⏳ <i>Auto-deletes in {t_sec}s</i>" if (user_id != ADMIN_ID and t_sec > 0) else ""
+        ad_block = f"\n\n📢 <b>SPONSORED AD:</b>\n{html.escape(get_ad_text())}" if ads_enabled() else ""
 
-        # 1. फोटो के साथ सिर्फ़ छोटा हेडर भेजें (कभी 'message caption is too long' एरर नहीं आएगा)
         def build_header_caption(p):
             return (
                 f"<blockquote>"
@@ -1145,37 +1440,39 @@ def handle_text_inputs(message):
                 f"</blockquote>"
             )
 
-        report_markup = user_main_markup(user_id)
+        # Mini App button directly below the search details (separate from main menu)
+        report_btn_markup = None
         if PUBLIC_BASE_URL:
             try:
-                web_btn = types.InlineKeyboardButton(
-                    text="🌐 OPEN FULL REPORT (MINI APP)",
-                    web_app=types.WebAppInfo(url=f"{PUBLIC_BASE_URL}/report/{report_id}")
+                report_btn_markup = types.InlineKeyboardMarkup()
+                report_btn_markup.add(
+                    types.InlineKeyboardButton(
+                        text="🌐 OPEN FULL REPORT (MINI APP)",
+                        web_app=types.WebAppInfo(url=f"{PUBLIC_BASE_URL}/report/{report_id}")
+                    )
                 )
-                report_markup.add(web_btn)
             except Exception:
                 pass
 
         sent_photo = send_vip_photo(message.chat.id, RESULT_3D_PHOTO, build_header_caption, reply_to_id=message.message_id)
 
-        # 2. पूरा डेटा बिना काटे और बिना किसी लिमिट एरर के (ऑटो-स्प्लिट करके) भेजें
         chunk_size = 3200
         chunks = [result_display[i:i+chunk_size] for i in range(0, len(result_display), chunk_size)] or ["No data found."]
         sent_msgs = []
         for idx, chunk in enumerate(chunks):
             safe_chunk = html.escape(chunk)
             is_last = (idx == len(chunks) - 1)
-            msg_markup = report_markup if is_last else None
+            msg_markup = report_btn_markup if is_last else None
+            extra_ad = ad_block if is_last else ""
             m = send_vip_message(
                 message.chat.id,
-                lambda p, sc=safe_chunk: f"<blockquote><pre>{sc}</pre>{timer_note}{admin_footer(p)}</blockquote>",
+                lambda p, sc=safe_chunk, ea=extra_ad: f"<blockquote><pre>{sc}</pre>{timer_note}{ea}{admin_footer(p)}</blockquote>",
                 reply_to_id=message.message_id,
                 markup=msg_markup
             )
             if m:
                 sent_msgs.append(m)
 
-        # 3. ऑटो-डिलीट (सिर्फ़ आम यूज़र्स के लिए, एडमिन का डेटा सुरक्षित रहेगा)
         if user_id != ADMIN_ID and t_sec > 0:
             if sent_photo:
                 auto_delete_msg(sent_photo.chat.id, sent_photo.message_id, t_sec)
@@ -1207,4 +1504,8 @@ if __name__ == "__main__":
     except Exception:
         pass
     print("Ultra-VIP Bot is starting...")
-    bot.infinity_polling(none_stop=True, skip_pending=True)
+    bot.infinity_polling(
+        none_stop=True,
+        skip_pending=True,
+        allowed_updates=["message", "callback_query", "chat_member"]
+    )
